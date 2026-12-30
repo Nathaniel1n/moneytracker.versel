@@ -1,7 +1,16 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { type Session, type User } from '@supabase/supabase-js';
+import { type EmailOtpType, type Session, type User } from '@supabase/supabase-js';
 import * as Linking from 'expo-linking';
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { Platform } from 'react-native';
 
 import { getSupabaseClient } from '@/services/supabase/client';
 import { getBackendConfig } from '@/services/supabase/config';
@@ -9,6 +18,12 @@ import { mapSupabaseError } from '@/services/supabase/errors';
 import { fetchUserProfile, updateUserProfile } from '@/services/supabase/profileService';
 import { useAppTheme } from '@/theme';
 import type { AuthActionResult, AuthStatus, ProfileUpdateInput, UserProfile } from '@/types/auth';
+import {
+  extractAuthCallbackError,
+  extractAuthCallbackParams,
+  isRecoveryCallbackUrl,
+  resolveAuthRedirectUrl,
+} from '@/utils/authRedirect';
 
 export interface AuthContextValue {
   status: AuthStatus;
@@ -18,40 +33,31 @@ export interface AuthContextValue {
   user: User | null;
   profile: UserProfile | null;
   isRecoveryMode: boolean;
+  verifyingRecovery: boolean;
+  recoveryError: string | null;
   signIn: (email: string, password: string) => Promise<AuthActionResult>;
   signUp: (fullName: string, email: string, password: string) => Promise<AuthActionResult>;
   signOut: () => Promise<AuthActionResult>;
   requestPasswordReset: (email: string) => Promise<AuthActionResult>;
+  verifyRecoveryCode: (email: string, code: string) => Promise<AuthActionResult>;
   updatePassword: (newPassword: string) => Promise<AuthActionResult>;
   updateProfile: (input: ProfileUpdateInput) => Promise<AuthActionResult>;
   refreshProfile: () => Promise<void>;
   clearRecoveryMode: () => void;
+  clearRecoveryError: () => void;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
-function extractUrlParams(url: string): Record<string, string> {
-  const params: Record<string, string> = {};
-  const queryIndex = url.indexOf('?');
-  const hashIndex = url.indexOf('#');
-
-  const queryPart =
-    queryIndex !== -1
-      ? url.slice(queryIndex + 1, hashIndex !== -1 && hashIndex > queryIndex ? hashIndex : undefined)
-      : '';
-  const hashPart = hashIndex !== -1 ? url.slice(hashIndex + 1) : '';
-
-  for (const segment of [queryPart, hashPart]) {
-    if (!segment) continue;
-    for (const pair of segment.split('&')) {
-      const [rawKey, rawVal] = pair.split('=');
-      if (rawKey && rawVal !== undefined) {
-        params[decodeURIComponent(rawKey)] = decodeURIComponent(rawVal);
-      }
-    }
+function cleanBrowserCallbackUrl(targetPath: string): void {
+  if (Platform.OS !== 'web' || typeof window === 'undefined' || !window.history?.replaceState) {
+    return;
   }
-
-  return params;
+  try {
+    window.history.replaceState({}, document.title, targetPath);
+  } catch {
+    // Ignore history API restrictions
+  }
 }
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
@@ -65,6 +71,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [isRecoveryMode, setIsRecoveryMode] = useState(false);
+  const [verifyingRecovery, setVerifyingRecovery] = useState(false);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
+  const recoveryPendingRef = useRef(false);
 
   const loadProfileForUser = useCallback(
     async (user: User) => {
@@ -93,31 +102,98 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const handleDeepLinkUrl = useCallback(
     async (url: string | null) => {
       if (!url || !client) return;
-      const params = extractUrlParams(url);
+      const params = extractAuthCallbackParams(url);
+      const isRecovery = isRecoveryCallbackUrl(url, params);
 
-      if (params.code) {
-        const { data, error } = await client.auth.exchangeCodeForSession(params.code);
-        if (!error && data.session) {
-          setSession(data.session);
-          setStatus('authenticated');
-          if (params.type === 'recovery' || url.includes('reset-password')) {
-            setIsRecoveryMode(true);
-          }
+      const callbackError = extractAuthCallbackError(params);
+      if (callbackError) {
+        recoveryPendingRef.current = false;
+        setVerifyingRecovery(false);
+        setRecoveryError(callbackError);
+        if (isRecovery || params.error_code === 'otp_expired') {
+          setIsRecoveryMode(true);
+          cleanBrowserCallbackUrl('/reset-password');
         }
         return;
       }
 
-      if (params.access_token && params.refresh_token) {
-        const { data, error } = await client.auth.setSession({
-          access_token: params.access_token,
-          refresh_token: params.refresh_token,
-        });
-        if (!error && data.session) {
-          setSession(data.session);
-          setStatus('authenticated');
-          if (params.type === 'recovery' || url.includes('reset-password')) {
-            setIsRecoveryMode(true);
+      const hasTokenHash = Boolean(params.token_hash && params.type);
+      const hasCode = Boolean(params.code);
+      const hasSessionTokens = Boolean(params.access_token && params.refresh_token);
+
+      if (!hasTokenHash && !hasCode && !hasSessionTokens) {
+        return;
+      }
+
+      // Mark recovery mode BEFORE calling Supabase auth methods so onAuthStateChange('SIGNED_IN')
+      // never races ahead and redirects the user away from /reset-password.
+      if (isRecovery) {
+        recoveryPendingRef.current = true;
+        setIsRecoveryMode(true);
+        setVerifyingRecovery(true);
+        setRecoveryError(null);
+      }
+
+      try {
+        let verifiedSession: Session | null = null;
+        let authError: unknown = null;
+
+        if (hasTokenHash) {
+          const { data, error } = await client.auth.verifyOtp({
+            token_hash: params.token_hash,
+            type: params.type as EmailOtpType,
+          });
+          verifiedSession = data.session ?? null;
+          authError = error;
+        } else if (hasCode) {
+          const { data, error } = await client.auth.exchangeCodeForSession(params.code);
+          verifiedSession = data.session ?? null;
+          authError = error;
+        } else if (hasSessionTokens) {
+          const { data, error } = await client.auth.setSession({
+            access_token: params.access_token,
+            refresh_token: params.refresh_token,
+          });
+          verifiedSession = data.session ?? null;
+          authError = error;
+        }
+
+        if (authError || !verifiedSession) {
+          recoveryPendingRef.current = false;
+          setVerifyingRecovery(false);
+          if (isRecovery) {
+            setRecoveryError(
+              mapSupabaseError(
+                authError,
+                'This password reset link is invalid or has expired. Request a new link below.',
+              ),
+            );
+            cleanBrowserCallbackUrl('/reset-password');
           }
+          return;
+        }
+
+        setSession(verifiedSession);
+        setStatus('authenticated');
+        setVerifyingRecovery(false);
+        setRecoveryError(null);
+        if (isRecovery) {
+          setIsRecoveryMode(true);
+          cleanBrowserCallbackUrl('/reset-password');
+        } else {
+          cleanBrowserCallbackUrl('/');
+        }
+      } catch (error) {
+        recoveryPendingRef.current = false;
+        setVerifyingRecovery(false);
+        if (isRecovery) {
+          setRecoveryError(
+            mapSupabaseError(
+              error,
+              'This password reset link is invalid or has expired. Request a new link below.',
+            ),
+          );
+          cleanBrowserCallbackUrl('/reset-password');
         }
       }
     },
@@ -134,7 +210,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async function bootstrapSession() {
       if (!client) return;
       try {
-        const initialUrl = await Linking.getInitialURL();
+        const initialUrl =
+          Platform.OS === 'web' && typeof window !== 'undefined'
+            ? window.location.href
+            : await Linking.getInitialURL();
+
         if (initialUrl) {
           await handleDeepLinkUrl(initialUrl);
         }
@@ -166,11 +246,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const { data: authListener } = client.auth.onAuthStateChange((event, nextSession) => {
       if (!isMounted) return;
 
-      if (event === 'PASSWORD_RECOVERY') {
+      if (event === 'PASSWORD_RECOVERY' || recoveryPendingRef.current) {
         setIsRecoveryMode(true);
       }
 
       if (!nextSession) {
+        recoveryPendingRef.current = false;
         setSession(null);
         setProfile(null);
         setStatus('unauthenticated');
@@ -186,10 +267,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       void handleDeepLinkUrl(url);
     });
 
+    const handleHashChange = () => {
+      if (typeof window !== 'undefined') {
+        void handleDeepLinkUrl(window.location.href);
+      }
+    };
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      window.addEventListener('hashchange', handleHashChange);
+    }
+
     return () => {
       isMounted = false;
       authListener.subscription.unsubscribe();
       urlSubscription.remove();
+      if (Platform.OS === 'web' && typeof window !== 'undefined') {
+        window.removeEventListener('hashchange', handleHashChange);
+      }
     };
   }, [client, handleDeepLinkUrl, loadProfileForUser]);
 
@@ -198,6 +291,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!client) {
         return { ok: false, error: config.reason ?? 'Supabase is not configured.' };
       }
+      recoveryPendingRef.current = false;
+      setIsRecoveryMode(false);
+      setRecoveryError(null);
       const { error } = await client.auth.signInWithPassword({
         email: email.trim(),
         password,
@@ -215,7 +311,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!client) {
         return { ok: false, error: config.reason ?? 'Supabase is not configured.' };
       }
-      const redirectTo = Linking.createURL('login');
+      const redirectTo = resolveAuthRedirectUrl('login');
       const { data, error } = await client.auth.signUp({
         email: email.trim(),
         password,
@@ -249,7 +345,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (error) {
       return { ok: false, error: mapSupabaseError(error, 'Unable to sign out.') };
     }
+    recoveryPendingRef.current = false;
     setIsRecoveryMode(false);
+    setVerifyingRecovery(false);
+    setRecoveryError(null);
     setProfile(null);
     setSession(null);
     setStatus('unauthenticated');
@@ -261,7 +360,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!client) {
         return { ok: false, error: config.reason ?? 'Supabase is not configured.' };
       }
-      const redirectTo = Linking.createURL('reset-password');
+      setRecoveryError(null);
+      const redirectTo = resolveAuthRedirectUrl('reset-password');
       const { error } = await client.auth.resetPasswordForEmail(email.trim(), {
         redirectTo,
       });
@@ -276,10 +376,66 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         message:
           config.mode === 'local-sql'
             ? 'If an account exists for that email, a password reset link was printed in your "npm run server" terminal.'
-            : 'If an account exists for that email, a password reset link has been sent.',
+            : 'If an account exists for that email, a reset email has been sent. Check your Inbox and Spam/Junk folder and open the link once.',
       };
     },
     [client, config.reason, config.mode],
+  );
+
+  const verifyRecoveryCode = useCallback(
+    async (email: string, code: string): Promise<AuthActionResult> => {
+      if (!client) {
+        return { ok: false, error: config.reason ?? 'Supabase is not configured.' };
+      }
+
+      const trimmedCode = code.trim();
+      const trimmedEmail = email.trim();
+      if (!trimmedCode) {
+        return { ok: false, error: 'Please enter your recovery code.' };
+      }
+
+      recoveryPendingRef.current = true;
+      setIsRecoveryMode(true);
+      setVerifyingRecovery(true);
+      setRecoveryError(null);
+
+      try {
+        const { data, error } = await client.auth.verifyOtp({
+          email: trimmedEmail,
+          token: trimmedCode,
+          type: 'recovery',
+        });
+
+        if (error || !data.session) {
+          recoveryPendingRef.current = false;
+          setVerifyingRecovery(false);
+          return {
+            ok: false,
+            error: mapSupabaseError(
+              error,
+              'That recovery code is invalid or expired. Request a new reset email and try again.',
+            ),
+          };
+        }
+
+        setSession(data.session);
+        setStatus('authenticated');
+        setVerifyingRecovery(false);
+        setRecoveryError(null);
+        return { ok: true, message: 'Recovery verified. Choose your new password.' };
+      } catch (error) {
+        recoveryPendingRef.current = false;
+        setVerifyingRecovery(false);
+        return {
+          ok: false,
+          error: mapSupabaseError(
+            error,
+            'That recovery code is invalid or expired. Request a new reset email and try again.',
+          ),
+        };
+      }
+    },
+    [client, config.reason],
   );
 
   const updatePassword = useCallback(
@@ -294,7 +450,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           error: mapSupabaseError(error, 'Unable to update password.'),
         };
       }
+      recoveryPendingRef.current = false;
       setIsRecoveryMode(false);
+      setVerifyingRecovery(false);
+      setRecoveryError(null);
       return { ok: true, message: 'Password updated successfully.' };
     },
     [client, config.reason],
@@ -326,7 +485,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [session, loadProfileForUser]);
 
   const clearRecoveryMode = useCallback(() => {
+    recoveryPendingRef.current = false;
     setIsRecoveryMode(false);
+    setVerifyingRecovery(false);
+    setRecoveryError(null);
+  }, []);
+
+  const clearRecoveryError = useCallback(() => {
+    setRecoveryError(null);
   }, []);
 
   const value = useMemo<AuthContextValue>(
@@ -338,14 +504,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       user: session?.user ?? null,
       profile,
       isRecoveryMode,
+      verifyingRecovery,
+      recoveryError,
       signIn,
       signUp,
       signOut,
       requestPasswordReset,
+      verifyRecoveryCode,
       updatePassword,
       updateProfile,
       refreshProfile,
       clearRecoveryMode,
+      clearRecoveryError,
     }),
     [
       status,
@@ -354,14 +524,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       session,
       profile,
       isRecoveryMode,
+      verifyingRecovery,
+      recoveryError,
       signIn,
       signUp,
       signOut,
       requestPasswordReset,
+      verifyRecoveryCode,
       updatePassword,
       updateProfile,
       refreshProfile,
       clearRecoveryMode,
+      clearRecoveryError,
     ],
   );
 

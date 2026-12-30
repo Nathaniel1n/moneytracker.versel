@@ -3,6 +3,11 @@ import { beforeEach, describe, expect, it, jest } from '@jest/globals';
 import { evaluateSupabaseConfig } from '@/services/supabase/config';
 import { mapSupabaseError } from '@/services/supabase/errors';
 import { secureStorageAdapter } from '@/services/supabase/secureStorage';
+import {
+  extractAuthCallbackError,
+  extractAuthCallbackParams,
+  isRecoveryCallbackUrl,
+} from '@/utils/authRedirect';
 
 const mockStore = new Map<string, string>();
 
@@ -50,6 +55,55 @@ describe('Supabase Configuration & Error Mapping', () => {
     expect(mapSupabaseError({ message: 'Network request failed' }, 'Fallback')).toContain(
       'internet connection',
     );
+    expect(
+      mapSupabaseError({ message: 'Email link is invalid or has expired' }, 'Fallback'),
+    ).toContain('expired or was already used');
+    expect(
+      mapSupabaseError(
+        { message: 'For security purposes, you can only request this after 42 seconds.' },
+        'Fallback',
+      ),
+    ).toContain('Too many reset requests');
+  });
+});
+
+describe('Auth Recovery Callback URL Parsing', () => {
+  it('parses implicit recovery tokens from hash fragments', () => {
+    const url =
+      'https://moneytracker-coral.vercel.app/reset-password#access_token=tok123&refresh_token=ref456&type=recovery';
+    const params = extractAuthCallbackParams(url);
+    expect(params.access_token).toBe('tok123');
+    expect(params.refresh_token).toBe('ref456');
+    expect(params.type).toBe('recovery');
+    expect(isRecoveryCallbackUrl(url, params)).toBe(true);
+    expect(extractAuthCallbackError(params)).toBeNull();
+  });
+
+  it('parses PKCE code and token_hash query parameters', () => {
+    const codeUrl = 'https://moneytracker-coral.vercel.app/reset-password?code=pkce_abc&type=recovery';
+    const codeParams = extractAuthCallbackParams(codeUrl);
+    expect(codeParams.code).toBe('pkce_abc');
+    expect(isRecoveryCallbackUrl(codeUrl, codeParams)).toBe(true);
+
+    const hashUrl = 'moneytrack://reset-password?token_hash=th_999&type=recovery';
+    const hashParams = extractAuthCallbackParams(hashUrl);
+    expect(hashParams.token_hash).toBe('th_999');
+    expect(isRecoveryCallbackUrl(hashUrl, hashParams)).toBe(true);
+  });
+
+  it('decodes + spaces in Supabase expired link error fragments', () => {
+    const expiredUrl =
+      'https://moneytracker-coral.vercel.app/reset-password#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired';
+    const params = extractAuthCallbackParams(expiredUrl);
+    expect(params.error_code).toBe('otp_expired');
+    expect(params.error_description).toBe('Email link is invalid or has expired');
+    expect(extractAuthCallbackError(params)).toContain('expired or was already used');
+  });
+
+  it('does not misclassify normal login URLs as password recovery', () => {
+    const loginUrl = 'https://moneytracker-coral.vercel.app/login';
+    const params = extractAuthCallbackParams(loginUrl);
+    expect(isRecoveryCallbackUrl(loginUrl, params)).toBe(false);
   });
 });
 

@@ -22,7 +22,7 @@ configureNotificationHandler();
 
 function RootNavigator() {
   const { navigationTheme, isDark, isHydrated, colors } = useAppTheme();
-  const { status, isRecoveryMode } = useAuth();
+  const { status, isRecoveryMode, verifyingRecovery } = useAuth();
   const segments = useSegments();
   const router = useRouter();
 
@@ -42,7 +42,7 @@ function RootNavigator() {
     const secondSegment = segmentList[1];
     const inAuthGroup = firstSegment === '(auth)';
 
-    if (isRecoveryMode) {
+    if (isRecoveryMode || verifyingRecovery) {
       if (!(inAuthGroup && secondSegment === 'reset-password')) {
         router.replace('/(auth)/reset-password');
       }
@@ -59,7 +59,7 @@ function RootNavigator() {
     if (inAuthGroup) {
       router.replace('/(tabs)');
     }
-  }, [isHydrated, status, isRecoveryMode, segments, router]);
+  }, [isHydrated, status, isRecoveryMode, verifyingRecovery, segments, router]);
 
   if (!isHydrated || status === 'loading') {
     return (

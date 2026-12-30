@@ -365,6 +365,18 @@ export function createLocalSqlClient(options: LocalApiConfigOptions = {}): Supab
       return { data: { user: session.user, session }, error: null };
     },
 
+    async verifyOtp(params: { email?: string; token?: string; token_hash?: string; type: string }) {
+      const code = (params.token ?? params.token_hash ?? '').trim();
+      const res = await httpJson<unknown>('/api/auth/exchange-code', { code });
+      if (res.error || !res.raw?.session) {
+        return { data: { user: null, session: null }, error: res.error ?? { message: 'Invalid or expired recovery code.' } };
+      }
+      const session = res.raw.session as Session;
+      await writeStoredSession(session);
+      emitAuth('PASSWORD_RECOVERY', session);
+      return { data: { user: session.user, session }, error: null };
+    },
+
     async setSession(tokens: { access_token: string; refresh_token: string }) {
       const res = await httpJson<unknown>('/api/auth/session', undefined, 'GET', tokens.access_token);
       if (res.error || !res.raw?.session) {

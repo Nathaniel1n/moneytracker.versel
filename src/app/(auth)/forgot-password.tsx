@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 
 import {
@@ -15,12 +15,15 @@ import { useAuth } from '@/features/auth/AuthContext';
 import { Layout, Radii, Spacing, useAppTheme } from '@/theme';
 import { validateEmail } from '@/utils/authValidation';
 
+const RESEND_COOLDOWN_SECONDS = 60;
+
 /**
- * Forgot password screen triggering Supabase's password reset email flow.
+ * Forgot password screen triggering Supabase's password reset email flow,
+ * with clear recovery steps and optional 6-digit recovery code verification.
  */
 export default function ForgotPasswordScreen() {
   const { colors } = useAppTheme();
-  const { isConfigured, requestPasswordReset } = useAuth();
+  const { isConfigured, requestPasswordReset, verifyRecoveryCode } = useAuth();
   const router = useRouter();
 
   const [email, setEmail] = useState('');
@@ -28,6 +31,28 @@ export default function ForgotPasswordScreen() {
   const [formError, setFormError] = useState<string | undefined>();
   const [sentMessage, setSentMessage] = useState<string | undefined>();
   const [submitting, setSubmitting] = useState(false);
+  const [cooldownSeconds, setCooldownSeconds] = useState(0);
+
+  const [showCodeSection, setShowCodeSection] = useState(false);
+  const [recoveryCode, setRecoveryCode] = useState('');
+  const [codeError, setCodeError] = useState<string | undefined>();
+  const [verifyingCode, setVerifyingCode] = useState(false);
+
+  useEffect(() => {
+    if (cooldownSeconds <= 0) return;
+    const timer = setTimeout(() => {
+      setCooldownSeconds((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [cooldownSeconds]);
+
+  function handleGoBack() {
+    if (router.canGoBack()) {
+      router.back();
+    } else {
+      router.replace('/(auth)/login');
+    }
+  }
 
   async function handleResetRequest() {
     setFormError(undefined);
@@ -47,8 +72,37 @@ export default function ForgotPasswordScreen() {
         return;
       }
       setSentMessage(result.message);
+      setCooldownSeconds(RESEND_COOLDOWN_SECONDS);
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleVerifyCode() {
+    setFormError(undefined);
+    setCodeError(undefined);
+
+    const emailResult = validateEmail(email);
+    setEmailError(emailResult.error);
+    if (!emailResult.valid) {
+      return;
+    }
+
+    if (recoveryCode.trim().length < 6) {
+      setCodeError('Enter the recovery code from your email.');
+      return;
+    }
+
+    setVerifyingCode(true);
+    try {
+      const result = await verifyRecoveryCode(email, recoveryCode);
+      if (!result.ok) {
+        setFormError(result.error);
+        return;
+      }
+      router.replace('/(auth)/reset-password');
+    } finally {
+      setVerifyingCode(false);
     }
   }
 
@@ -58,7 +112,7 @@ export default function ForgotPasswordScreen() {
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Back to sign in"
-          onPress={() => router.back()}
+          onPress={handleGoBack}
           style={[
             styles.backBtn,
             { backgroundColor: colors.surface, borderColor: colors.border },
@@ -68,14 +122,14 @@ export default function ForgotPasswordScreen() {
         <View style={styles.headerText}>
           <AppText variant="title">Forgot Password</AppText>
           <AppText variant="caption" color="textSecondary">
-            We will send a secure reset link to your email
+            Recover access to your MoneyTrack account safely
           </AppText>
         </View>
       </View>
 
       <Card padding="lg">
         <View style={styles.form}>
-          {formError ? <ErrorBanner title="Request failed" message={formError} /> : null}
+          {formError ? <ErrorBanner title="Recovery issue" message={formError} /> : null}
 
           {sentMessage ? (
             <View
@@ -103,19 +157,86 @@ export default function ForgotPasswordScreen() {
             autoCapitalize="none"
             autoComplete="email"
             leftIcon="mail-outline"
-            editable={isConfigured && !submitting}
+            editable={isConfigured && !submitting && !verifyingCode}
           />
 
           <Button
-            label="Send Reset Link"
+            label={
+              cooldownSeconds > 0
+                ? `Resend Reset Link (${cooldownSeconds}s)`
+                : sentMessage
+                  ? 'Resend Reset Link'
+                  : 'Send Reset Link'
+            }
             onPress={() => {
               void handleResetRequest();
             }}
             loading={submitting}
-            disabled={!isConfigured}
+            disabled={!isConfigured || cooldownSeconds > 0 || verifyingCode}
             fullWidth
             size="lg"
           />
+
+          <View
+            style={[
+              styles.stepsBox,
+              { backgroundColor: colors.surfaceMuted, borderColor: colors.border },
+            ]}>
+            <AppText variant="label" color="text">
+              How password recovery works
+            </AppText>
+            <AppText variant="caption" color="textSecondary">
+              1. Enter the email address you registered with MoneyTrack.
+            </AppText>
+            <AppText variant="caption" color="textSecondary">
+              2. Open the password reset email (check Spam or Junk too) and tap the link once.
+            </AppText>
+            <AppText variant="caption" color="textSecondary">
+              3. MoneyTrack opens the Set New Password screen so you can pick a new password.
+            </AppText>
+          </View>
+
+          <Button
+            label={showCodeSection ? 'Hide Recovery Code Form' : 'Have a 6-digit recovery code?'}
+            variant="ghost"
+            onPress={() => {
+              setShowCodeSection((prev) => !prev);
+              setCodeError(undefined);
+            }}
+            fullWidth
+          />
+
+          {showCodeSection ? (
+            <View
+              style={[
+                styles.codeBox,
+                { borderColor: colors.border, backgroundColor: colors.surfaceMuted },
+              ]}>
+              <AppTextInput
+                label="Recovery Code"
+                value={recoveryCode}
+                onChangeText={(value) => {
+                  setRecoveryCode(value);
+                  if (codeError) setCodeError(undefined);
+                }}
+                error={codeError}
+                placeholder="Enter code from your email"
+                autoCapitalize="none"
+                leftIcon="key-outline"
+                editable={isConfigured && !verifyingCode}
+              />
+              <Button
+                label="Verify Code & Reset Password"
+                variant="secondary"
+                onPress={() => {
+                  void handleVerifyCode();
+                }}
+                loading={verifyingCode}
+                disabled={!isConfigured || submitting}
+                fullWidth
+              />
+            </View>
+          ) : null}
         </View>
       </Card>
     </ScreenContainer>
@@ -154,5 +275,17 @@ const styles = StyleSheet.create({
   },
   successText: {
     flex: 1,
+  },
+  stepsBox: {
+    gap: Spacing.xs,
+    padding: Spacing.md,
+    borderRadius: Radii.md,
+    borderWidth: 1,
+  },
+  codeBox: {
+    gap: Spacing.sm,
+    padding: Spacing.md,
+    borderRadius: Radii.md,
+    borderWidth: 1,
   },
 });

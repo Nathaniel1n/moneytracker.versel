@@ -30,6 +30,7 @@ import {
 import { getSupabaseClient } from '@/services/supabase/client';
 import { mapSupabaseError } from '@/services/supabase/errors';
 import { Layout, Radii, Spacing, useAppTheme } from '@/theme';
+import { validatePassword, validatePasswordConfirmation } from '@/utils/authValidation';
 
 /**
  * Complete MoneyTrack Settings screen: notifications, privacy mask, data export,
@@ -37,7 +38,7 @@ import { Layout, Radii, Spacing, useAppTheme } from '@/theme';
  */
 export default function SettingsScreen() {
   const { colors } = useAppTheme();
-  const { user, updateProfile, signOut } = useAuth();
+  const { user, updateProfile, updatePassword, signOut } = useAuth();
   const {
     accounts,
     categories,
@@ -67,6 +68,13 @@ export default function SettingsScreen() {
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [confirmDeleteModal, setConfirmDeleteModal] = useState(false);
   const [deletingAccount, setDeletingAccount] = useState(false);
+
+  const [showPasswordBox, setShowPasswordBox] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [passwordError, setPasswordError] = useState<string | undefined>();
+  const [confirmPasswordError, setConfirmPasswordError] = useState<string | undefined>();
+  const [savingPassword, setSavingPassword] = useState(false);
 
   useEffect(() => {
     void getReminderPermissionStatus().then(setPermStatus);
@@ -105,6 +113,35 @@ export default function SettingsScreen() {
       setExportMessage(result.message ?? 'Data exported successfully.');
     } finally {
       setExporting(false);
+    }
+  }
+
+  async function handleChangePassword() {
+    setError(null);
+    setExportMessage(null);
+
+    const passwordResult = validatePassword(newPassword);
+    const confirmResult = validatePasswordConfirmation(newPassword, confirmNewPassword);
+    setPasswordError(passwordResult.error);
+    setConfirmPasswordError(confirmResult.error);
+
+    if (!passwordResult.valid || !confirmResult.valid) {
+      return;
+    }
+
+    setSavingPassword(true);
+    try {
+      const result = await updatePassword(newPassword);
+      if (!result.ok) {
+        setError(result.error ?? 'Unable to update password.');
+        return;
+      }
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setShowPasswordBox(false);
+      setExportMessage('Password updated successfully.');
+    } finally {
+      setSavingPassword(false);
     }
   }
 
@@ -262,6 +299,79 @@ export default function SettingsScreen() {
             }}
             fullWidth
           />
+        </View>
+      </Card>
+
+      <Card padding="base">
+        <View style={styles.dangerZone}>
+          <AppText variant="heading">Password &amp; Security</AppText>
+          <AppText variant="caption" color="textSecondary">
+            Update your account password directly while signed in.
+          </AppText>
+
+          {!showPasswordBox ? (
+            <Button
+              label="Change Password"
+              variant="outline"
+              icon="lock-closed-outline"
+              onPress={() => setShowPasswordBox(true)}
+              fullWidth
+            />
+          ) : (
+            <View style={styles.deleteConfirmStack}>
+              <AppTextInput
+                label="New Password"
+                value={newPassword}
+                onChangeText={(value) => {
+                  setNewPassword(value);
+                  if (passwordError) setPasswordError(undefined);
+                }}
+                error={passwordError}
+                helperText="At least 8 characters including a letter and a number."
+                placeholder="Enter new password"
+                isPassword
+                autoCapitalize="none"
+                leftIcon="lock-closed-outline"
+                editable={!savingPassword}
+              />
+              <AppTextInput
+                label="Confirm New Password"
+                value={confirmNewPassword}
+                onChangeText={(value) => {
+                  setConfirmNewPassword(value);
+                  if (confirmPasswordError) setConfirmPasswordError(undefined);
+                }}
+                error={confirmPasswordError}
+                placeholder="Re-enter new password"
+                isPassword
+                autoCapitalize="none"
+                leftIcon="shield-checkmark-outline"
+                editable={!savingPassword}
+              />
+              <View style={styles.deleteActions}>
+                <Button
+                  label="Cancel"
+                  variant="outline"
+                  onPress={() => {
+                    setShowPasswordBox(false);
+                    setNewPassword('');
+                    setConfirmNewPassword('');
+                    setPasswordError(undefined);
+                    setConfirmPasswordError(undefined);
+                  }}
+                  style={styles.deleteBtn}
+                />
+                <Button
+                  label="Save Password"
+                  loading={savingPassword}
+                  onPress={() => {
+                    void handleChangePassword();
+                  }}
+                  style={styles.deleteBtn}
+                />
+              </View>
+            </View>
+          )}
         </View>
       </Card>
 

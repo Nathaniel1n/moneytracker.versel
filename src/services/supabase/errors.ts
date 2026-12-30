@@ -22,8 +22,20 @@ export function mapSupabaseError(error: unknown, fallbackMessage: string): strin
   if (lower.includes('password should be at least') || lower.includes('weak password')) {
     return 'Please choose a stronger password (at least 8 characters with letters and numbers).';
   }
-  if (lower.includes('rate limit') || lower.includes('too many requests')) {
-    return 'Too many attempts. Please wait a moment and try again.';
+  if (
+    lower.includes('otp_expired') ||
+    lower.includes('token has expired') ||
+    lower.includes('link is invalid or has expired') ||
+    lower.includes('one-time token not found')
+  ) {
+    return 'This recovery link or code has expired or was already used. Please request a new reset link.';
+  }
+  if (
+    lower.includes('rate limit') ||
+    lower.includes('too many requests') ||
+    lower.includes('for security purposes, you can only request this after')
+  ) {
+    return 'Too many reset requests. Please wait a minute and try again.';
   }
   if (lower.includes('cannot reach the moneytrack sql server')) {
     return rawMessage;
